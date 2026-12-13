@@ -1,7 +1,6 @@
 const express = require("express");
-const { exec } = require("child_process");
+const net = require("net");
 const path = require("path");
-const fs = require("fs");
 
 const app = express();
 app.set("trust proxy", 1);
@@ -24,8 +23,8 @@ function escapeHtml(value) {
 // A host is either a dotted-decimal IPv4 address, an IPv6 address, or a
 // DNS hostname made of dot-separated labels (letters, digits, hyphens;
 // no leading/trailing hyphen, 1-63 chars per label, 253 chars total).
-// Anything that doesn't match this is rejected outright, so the value
-// handed to ping is never anything but a single, inert host token.
+// Anything that doesn't match this is rejected outright before the host
+// is used for anything.
 const HOSTNAME_RE =
   /^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$/;
 const IPV4_RE = /^(\d{1,3}\.){3}\d{1,3}$/;
@@ -60,6 +59,48 @@ function rateLimitOk(ip) {
   return entry.count <= RATE_LIMIT_MAX;
 }
 
+// Checks reachability with a plain TCP connect instead of spawning an
+// external ping process. This is a pure Node socket call: no subprocess,
+// no shell, no command string of any kind is ever built from the host,
+// so there's no command-injection surface here at all, not even a
+// validated one. A connection refusal still counts as "up" because it
+// means the host answered at the network layer; a timeout or DNS
+// failure counts as "down".
+const CHECK_PORT = 80;
+const CHECK_TIMEOUT_MS = 2500;
+
+function checkHost(host) {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    const finish = (status, detail) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve({ status, detail });
+    };
+
+    socket.setTimeout(CHECK_TIMEOUT_MS);
+    socket.once("connect", () => {
+      finish("up", `Connected to ${host}:${CHECK_PORT} over TCP in under ${CHECK_TIMEOUT_MS}ms.`);
+    });
+    socket.once("timeout", () => {
+      finish("down", `No reply from ${host}:${CHECK_PORT} within ${CHECK_TIMEOUT_MS}ms.`);
+    });
+    socket.once("error", (err) => {
+      if (err.code === "ECONNREFUSED") {
+        finish("up", `${host} answered (connection refused on port ${CHECK_PORT}), so the host is reachable.`);
+      } else if (err.code === "ENOTFOUND" || err.code === "EAI_AGAIN") {
+        finish("down", `Could not resolve ${host}.`);
+      } else {
+        finish("down", `${err.code || "error"}: ${err.message}`);
+      }
+    });
+
+    socket.connect(CHECK_PORT, host);
+  });
+}
+
 function page(error, result) {
   const rows = recent
     .map(
@@ -85,7 +126,7 @@ function page(error, result) {
     <main>
       <section class="hero">
         <h1>One host. One reply.</h1>
-        <p class="lede">Reach pings a club host and keeps the reply. No account.</p>
+        <p class="lede">Reach checks a club host over the network and keeps the reply. No account.</p>
       </section>
       <form method="post" action="/" class="stack">
         <label><span>Host</span><input name="host" placeholder="shop-printer.club" required></label>
@@ -99,7 +140,7 @@ function page(error, result) {
         <tbody>${rows}</tbody>
       </table>
     </main>
-    <footer>Reach is unofficial. It only pings what you type.</footer>
+    <footer>Reach is unofficial. It only checks what you type.</footer>
   </div>
 </body>
 </html>`;
@@ -113,7 +154,7 @@ app.get("/", (_req, res) => {
   res.type("html").send(page(null, null));
 });
 
-app.post("/", (req, res) => {
+app.post("/", async (req, res) => {
   if (!rateLimitOk(req.ip)) {
     return res.status(429).type("html").send(page("Too many checks. Try again in a minute.", null));
   }
@@ -126,18 +167,8 @@ app.post("/", (req, res) => {
     return res.status(400).type("html").send(page("That doesn't look like a hostname or IP address.", null));
   }
 
-  // isValidHost() above only lets through letters, digits, dots, hyphens,
-  // and colons, none of which are shell metacharacters, so interpolating
-  // host here is safe: there is nothing left in it for a shell to treat
-  // as a second command. (A shell-less execFile() is the usual extra
-  // layer of defense, but some hosts refuse to exec a capability-bearing
-  // binary like ping directly and only allow it via a shell, so we rely
-  // on the validation gate as the actual control here.)
-  exec(`ping -c 1 -W 2 ${host}`, { timeout: 4000 }, (err, stdout, stderr) => {
-    const detail = (stdout || stderr || (err && err.message) || "no reply").slice(0, 800);
-    const status = err ? "down" : "up";
-    res.type("html").send(page(null, { host, status, detail }));
-  });
+  const { status, detail } = await checkHost(host);
+  res.type("html").send(page(null, { host, status, detail }));
 });
 
 const port = Number(process.env.PORT || 3000);
